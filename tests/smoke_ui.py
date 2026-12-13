@@ -1,7 +1,6 @@
 """有真实 Tk 环境的窗口工作流验收: 生成/复制/导出请求, 发送端校验和视频追加."""
 
 import tempfile
-import threading
 import time
 import sys
 import tkinter as tk
@@ -17,6 +16,15 @@ from repair_request import read
 from transfer_protocol import Packet, SOURCE
 from transfer_state import ReceiveTask
 from video_samples import samples
+
+
+def wait_for_preview(app):
+    deadline = time.monotonic() + 15
+    while app.preview_job is not None and time.monotonic() < deadline:
+        app.root.update()
+        time.sleep(0.01)
+    assert app.preview_job is None
+    assert app.generate_button.instate(['!disabled'])
 
 
 def main():
@@ -36,7 +44,8 @@ def main():
         app.task = task
         app.output.set(str(folder / 'received'))
         app.update_task()
-        app.generate()
+        wait_for_preview(app)
+        app.generate_button.invoke()
         app.copy()
         code = root.clipboard_get()
         assert code == app.feedback_code and '\n' not in code
@@ -56,8 +65,10 @@ def main():
         tx.code.set(code)
         tx.apply_request()
         assert tuple(task.missing) == tx.requested
-        app.selected = {len(app.map_cells) - 1}
-        app.generate(True)
+        app.select_cell(len(app.map_cells) - 1)
+        assert app.copy_button.instate(['disabled']) and not app.feedback_code
+        wait_for_preview(app)
+        app.generate_button.invoke()
         result = read(app.feedback_code, sender.parameters.task_id, sender.parameters.num_chunks)
         assert result.requested == (sender.parameters.num_chunks - 1,)
         app.launch(video)

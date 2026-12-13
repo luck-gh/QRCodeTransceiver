@@ -9,7 +9,7 @@ from itertools import islice
 
 from block_map import cells
 from fountain import Fountain
-from repair_request import HEAD, RequestError, create, integers, read, wrap
+from repair_request import HEAD, RequestError, create, exact_choices, extra_choices, integers, read, wrap
 from transfer_protocol import FOUNTAIN, SOURCE, Packet, PacketError, Parameters
 from transfer_state import ReceiveTask, SendTask
 
@@ -243,6 +243,75 @@ class TaskTests(unittest.TestCase):
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_compare_and_replay_actual_source_packets(self):
+        from transfer_protocol import make_payload
+        data = random.Random(42).randbytes(255800)
+        sender = SendTask(make_payload('demo.bin', data, 256, False), 256, 'demo.bin')
+        params = sender.parameters
+        missing = set(range(240, 360)) - {246, 253, 267, 279, 282, 297, 308, 323, 342, 351}
+        precise = exact_choices(params.task_id, params.num_chunks, missing)
+        shorter, all_blocks = extra_choices(precise[0], whole_task=True)
+        self.assertEqual([(len(f.code), len(f.requested)) for f in (precise[0], shorter, all_blocks)],
+                         [(105, 110), (85, 120), (73, 1000)])
+        self.assertEqual(shorter.requested, tuple(range(240, 360)))
+        self.assertEqual(all_blocks.mode, 'all')
+        for option in (precise[0], shorter, all_blocks):
+            receiver = ReceiveTask(params)
+            for index in range(params.num_chunks):
+                if index not in missing:
+                    receiver.feed(Packet(params, SOURCE, index, 1, sender.source(index)).text())
+            requested = sender.request(option.code).requested
+            self.assertEqual(requested, option.requested)
+            packets = list(islice(sender.rounds(requested), len(requested)))
+            self.assertEqual([packet.number for packet, _, _ in packets], list(requested))
+            self.assertEqual(sum(len(packet.data) for packet, _, _ in packets), len(requested) * 256)
+            for packet, _, total in packets:
+                self.assertEqual(total, len(requested))
+                receiver.feed(packet.text())
+            receiver.finish()
+            self.assertTrue(receiver.verified)
+
+    def test_exact_and_short_choices_use_real_lengths_and_preserve_coverage(self):
+        task_id = '25' * 32
+        total = 1000
+        for missing in ([37, 628], range(100, 400), range(0, total, 2), range(total - 1),
+                        range(total), random.Random(42).sample(range(total), 500)):
+            with self.subTest(missing=len(missing)):
+                exact = exact_choices(task_id, total, missing)
+                self.assertEqual(exact[0], create(task_id, total, missing))
+                self.assertEqual(len(exact), 5)
+                for option in exact:
+                    self.assertEqual(read(option.code, task_id, total).requested, tuple(sorted(missing)))
+                previous = exact[0]
+                *merged, full = extra_choices(previous, whole_task=True)
+                self.assertEqual(full, create(task_id, total, missing, 'all'))
+                for option in merged:
+                    self.assertLess(len(option.code), len(previous.code))
+                    self.assertLess(len(option.requested), total)
+                    self.assertGreater(set(option.requested), set(previous.requested))
+                    self.assertEqual(read(option.code, task_id, total), option)
+                    previous = option
+        self.assertEqual(exact_choices(task_id, total, []), ())
+        self.assertEqual(exact_choices(task_id, total, [1], [0]), ())
+        sparse = exact_choices(task_id, total, [37, 628])[0]
+        self.assertEqual([f.mode for f in extra_choices(sparse, whole_task=True)], ['all'])
+
+    def test_merges_cannot_cross_an_unselected_gap(self):
+        task_id = 'cd' * 32
+        scope = set(range(100, 151)) | set(range(152, 221))
+        missing = set(range(100, 221)) - {107, 115, 138, 143, 160, 169, 175, 183, 204, 212}
+        precise = exact_choices(task_id, 1000, missing, scope)[0]
+        alternatives = extra_choices(precise, whole_task=False)
+        self.assertTrue(alternatives)
+        for option in alternatives:
+            decoded = read(option.code, task_id, 1000)
+            self.assertEqual(set(decoded.scope), scope)
+            self.assertLessEqual(set(decoded.requested), scope)
+            self.assertGreater(set(decoded.requested), missing & scope)
+            self.assertNotIn(151, decoded.requested)
+        with self.assertRaises(RequestError):
+            create(task_id, 1000, missing, 'all', scope)
+
     def test_patterns_directions_and_actual_shortest_full_text(self):
         task_id = '12' * 32
         total = 129

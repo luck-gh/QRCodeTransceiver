@@ -41,6 +41,17 @@ class BlockMapViewTests(unittest.TestCase):
         y = max(2, row * view._row_height + 6 - origin)
         self.assertLess(y, view._canvas.winfo_height())
         view._click(SimpleNamespace(x=x, y=y))
+        view.flush_click()
+
+    def test_double_click_inspects_without_changing_repair_scope(self):
+        view = self.view
+        left, _, step, _, _ = view._layout
+        for stamp in (1000, 1050):
+            for event in ('<ButtonPress-1>', '<ButtonRelease-1>'):
+                view._canvas.event_generate(event, x=left + 3 * step + 2, y=7, time=stamp)
+        view.flush_click()
+        self.assertEqual(self.details, [3])
+        self.assertEqual(self.selections, [])
 
     def test_resize_and_scroll_keep_the_original_group_index(self):
         view = self.view

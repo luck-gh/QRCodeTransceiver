@@ -36,6 +36,8 @@ class BlockMapView(ttk.Frame):
         self._focused = False
         self._cursor = 0
         self._hover_position = None
+        self._pending_click = None
+        self._click_timer = None
 
         legend = ttk.Frame(self)
         legend.pack(anchor='w')
@@ -73,6 +75,7 @@ class BlockMapView(ttk.Frame):
         self._canvas.bind('<FocusIn>', lambda event: self._focus(True))
         self._canvas.bind('<FocusOut>', lambda event: self._focus(False))
         self._canvas.bind('<KeyPress>', self._key)
+        self._canvas.bind('<Destroy>', lambda _: self.cancel_click())
         theme.on_change(self._apply_theme)
         self._apply_theme()
 
@@ -87,6 +90,7 @@ class BlockMapView(ttk.Frame):
     def set_cells(self, states):
         """绘制 states 中的 Cell 快照, 保持原有分组和索引."""
         if len(states) != len(self.states) or (states and states[-1].end != self.states[-1].end):
+            self.cancel_click()
             self._cursor = 0
             self._hover_position = None
             self._canvas.yview_moveto(0)
@@ -209,19 +213,40 @@ class BlockMapView(ttk.Frame):
         self._update_summary()
 
     def _leave(self, event):
+        self.flush_click()
         self._hover_position = None
         self._update_summary()
 
     def _click(self, event):
+        self.flush_click()
         index = self._index_at(event.x, event.y)
         if index is not None:
             self._cursor = index
             self._canvas.focus_set()
+            self._update_boxes()
+            # Tk 会先派发单击再派发双击. 先显示光标, 确认为单击后再修改补传范围.
+            self._pending_click = index
+            self._click_timer = self.after(500, self.flush_click)
+
+    def cancel_click(self):
+        if self._click_timer is not None:
+            self.after_cancel(self._click_timer)
+            self._click_timer = None
+            self._pending_click = None
+
+    def flush_click(self):
+        if self._pending_click is not None:
+            index = self._pending_click
+            self.cancel_click()
             self.on_select(index)
 
     def _details(self, event):
         index = self._index_at(event.x, event.y)
-        if index is not None:
+        if self._pending_click != index:
+            # 两根相邻窄条可能落入 Tk 的双击距离, 仍是两次独立选择.
+            self._click(event)
+        elif index is not None:
+            self.cancel_click()
             self.on_details(index)
 
     def _scroll(self, *args):
@@ -235,6 +260,8 @@ class BlockMapView(ttk.Frame):
         self._scroll('scroll', -1 if event.delta > 0 else 1, 'units')
 
     def _focus(self, focused):
+        if not focused:
+            self.flush_click()
         self._focused = focused
         if focused and self.states:
             self._reveal_cursor()
@@ -259,6 +286,7 @@ class BlockMapView(ttk.Frame):
     def _key(self, event):
         if not self.states:
             return
+        self.flush_click()
         _, columns, _, _, _ = self._layout
         moves = {
             'Left': self._cursor - 1, 'Right': self._cursor + 1,

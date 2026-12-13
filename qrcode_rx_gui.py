@@ -7,6 +7,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -17,14 +19,14 @@ from block_map import cells
 from block_map_view import BlockMapView
 from legacy_receive import receive_legacy_video
 from receive_pipeline import process_video
+from repair_options_view import RepairOptionsDialog, encoding_name
+from repair_request import RequestError, exact_choices, extra_choices
 from screen_record import record_screen
 from transfer_state import ReceiveTask, atomic_write
 from ui_theme import Theme, load_defaults, save_defaults
 
 
 class ReceiverApp:
-    modes = {'自动最短': 'auto', '缺块模式': 'missing', '成功模式': 'success', '位图模式': 'bitmap', '全部重发': 'all'}
-
     def __init__(self, root):
         self.root, self.task = root, None
         self.worker = None
@@ -32,6 +34,12 @@ class ReceiverApp:
         self.stop_event, self.close_event = threading.Event(), threading.Event()
         self.selected = set()
         self.map_cells, self.missing = [], []
+        self.preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='repair-preview')
+        self.preview_job = None
+        self.preview_stop = threading.Event()
+        self.exact, self.alternatives = (), ()
+        self.choice = None
+        self.code_window = None
         self.saved = True
         self.log_lines, self.text_widgets = [], set()
         self.log_widget = None
@@ -148,7 +156,7 @@ class ReceiverApp:
     def build_repair(self):
         self.repair = ttk.Frame(self.content)
         self.repair.grid(row=1, column=0, sticky='ew')
-        self.repair.columnconfigure((1, 3), weight=1, uniform='scope')
+        self.repair.columnconfigure(1, weight=1)
         ttk.Separator(self.repair).grid(row=0, column=0, columnspan=5, sticky='ew', pady=(4, 2))
         ttk.Label(self.repair, text='待补源块').grid(row=1, column=0, sticky='w', padx=(0, 12))
         self.missing_summary = tk.StringVar()
@@ -158,16 +166,19 @@ class ReceiverApp:
         ttk.Separator(self.repair).grid(row=2, column=0, columnspan=5, sticky='ew', pady=(4, 2))
         ttk.Label(self.repair, text='补传请求', style='ReceiverHeading.TLabel').grid(row=3, column=0, columnspan=5, sticky='w')
 
-        self.scope, self.mode = tk.StringVar(value='整个任务'), tk.StringVar(value='自动最短')
-        ttk.Label(self.repair, text='范围').grid(row=4, column=0, sticky='w')
-        ttk.Combobox(self.repair, textvariable=self.scope, values=('整个任务', '选中区域'),
-                     state='readonly', width=8).grid(row=4, column=1, sticky='ew')
-        ttk.Label(self.repair, text='编码').grid(row=4, column=2, sticky='w', padx=(12, 6))
-        ttk.Combobox(self.repair, textvariable=self.mode, values=tuple(self.modes), state='readonly', width=8).grid(
-            row=4, column=3, sticky='ew')
-        ttk.Button(self.repair, text='清除选区', command=self.clear_selection).grid(row=4, column=4, padx=(8, 0))
-        ttk.Button(self.repair, text='生成补传码', command=self.generate, style='Primary.TButton').grid(
-            row=5, column=0, columnspan=5, sticky='ew', pady=(4, 2))
+        self.scope = tk.StringVar(value='整个任务')
+        controls = ttk.Frame(self.repair)
+        controls.grid(row=4, column=0, columnspan=5, sticky='ew', pady=(4, 2))
+        controls.columnconfigure(1, weight=1)
+        ttk.Label(controls, text='范围').grid(row=0, column=0, sticky='w', padx=(0, 8))
+        ttk.Combobox(controls, textvariable=self.scope, values=('整个任务', '选中区域'),
+                     state='readonly', width=8).grid(row=0, column=1, sticky='ew')
+        self.clear_button = ttk.Button(controls, text='清除选区', command=self.clear_selection)
+        self.clear_button.grid(row=0, column=2, padx=(8, 0))
+        self.compare_button = ttk.Button(controls, text='比较方案…', command=self.compare_options)
+        self.compare_button.grid(row=0, column=3, padx=8)
+        self.generate_button = ttk.Button(controls, text='生成补传码', command=self.generate, style='Primary.TButton')
+        self.generate_button.grid(row=0, column=4)
 
         code_area = ttk.Frame(self.repair)
         code_area.grid(row=6, column=0, columnspan=5, sticky='ew')
@@ -178,8 +189,7 @@ class ReceiverApp:
         preview = ttk.Frame(code_area)
         preview.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(0, 4))
         preview.columnconfigure(0, weight=1)
-        self.view_code_button = ttk.Button(preview, text='查看完整补传码',
-                                           command=lambda: self.show_text('补传码', self.feedback_code, 'char'))
+        self.view_code_button = ttk.Button(preview, text='查看完整补传码', command=self.show_code)
         self.view_code_button.grid(row=0, column=1, sticky='e', padx=(8, 0))
         self.code = tk.StringVar()
         ttk.Entry(preview, textvariable=self.code, state='readonly', width=1).grid(row=0, column=0, sticky='ew')
@@ -187,9 +197,8 @@ class ReceiverApp:
         self.copy_button.grid(row=2, column=0, sticky='ew', padx=(0, 4))
         self.export_button = ttk.Button(code_area, text='导出 .qrreq…', command=self.export)
         self.export_button.grid(row=2, column=1, sticky='ew', padx=(4, 0))
-        self.scope.trace_add('write', lambda *_: self.clear_code())
-        self.mode.trace_add('write', lambda *_: self.clear_code())
-        self.clear_code()
+        self.scope.trace_add('write', self.preview_choices)
+        self.preview_choices()
 
     def build_result(self):
         self.result = ttk.Frame(self.content)
@@ -278,6 +287,8 @@ class ReceiverApp:
 
     def cancel_timers(self, event):
         if event.widget is self.root:
+            self.cancel_preview()
+            self.preview_pool.shutdown(wait=False, cancel_futures=True)
             self.cancel_wait()
             if self.poll_after is not None:
                 self.root.after_cancel(self.poll_after)
@@ -370,8 +381,10 @@ class ReceiverApp:
             self.result.grid_remove()
         if task_visible and not busy and self.missing:
             self.repair.grid()
+            self.import_button.configure(style='TButton')
         else:
             self.repair.grid_remove()
+            self.import_button.configure(style='Primary.TButton')
 
         if phase in ('recording', 'saving_recording', 'legacy'):
             if str(self.progress.cget('mode')) != 'indeterminate':
@@ -485,10 +498,13 @@ class ReceiverApp:
 
     def refresh_task(self):
         task = self.task
-        self.missing = task.missing
+        missing = task.missing
         self.show_counts(task.parameters.task_id[:12], task.done, task.parameters.num_chunks,
                          '现场已保存' if self.saved else '现场未保存')
         self.draw(cells(task))
+        if missing != self.missing:
+            self.missing = missing
+            self.preview_choices()
         preview = '、'.join(f'#{index}' for index in self.missing[:5])
         if len(self.missing) > 5:
             preview += f' … 共 {len(self.missing):,} 块'
@@ -528,7 +544,8 @@ class ReceiverApp:
             return (f"{label} · {action} · {counts} · 本轮新增 {event['new_blocks']:,} 块。 "
                     f"{event['error'] or event['next_step']}")
         if action == '生成补传请求':
-            return f"{label} · {counts} · 请求 {event['requested']:,} 块，{event['mode']}，{event['code_length']:,} 字符。"
+            extra = f"，额外 {event['extra']:,} 包" if event.get('extra') else ''
+            return f"{label} · {counts} · 请求 {event['requested']:,} 块{extra}，{event['mode']}，{event['code_length']:,} 字符。"
         if action == '现场已保存':
             return f"{label} · {counts} · 现场已保存：{event['path']}"
         return f"{label} · {action} · {event.get('error', '')}"
@@ -543,8 +560,7 @@ class ReceiverApp:
             return
         self.selected.symmetric_difference_update((index,))
         self.draw(self.map_cells)
-        if self.scope.get() == '选中区域':
-            self.clear_code()
+        self.scope.set('选中区域')
 
     def cell_details(self, index):
         cell = self.map_cells[index]
@@ -555,57 +571,134 @@ class ReceiverApp:
     def clear_selection(self):
         self.selected.clear()
         self.draw(self.map_cells)
-        if self.scope.get() == '选中区域':
-            self.clear_code()
+        self.preview_choices()
 
     def reset_request(self):
+        self.map_view.cancel_click()
         self.selected.clear()
+        self.missing = []
         self.scope.set('整个任务')
-        self.clear_code()
 
-    def clear_code(self):
-        self.set_code('', '尚未生成补传码')
+    def cancel_preview(self):
+        self.preview_stop.set()
+        if self.preview_job is not None:
+            self.preview_job.cancel()
+            self.preview_job = None
 
-    def set_code(self, code, summary):
+    def preview_choices(self, *_):
+        """范围和缺块共同决定快照. 只轮询当前任务的 Future, 丢弃过期结果."""
+        self.cancel_preview()
+        self.exact, self.alternatives = (), ()
+        self.choice = None
+        self.set_code('')
+        self.clear_button.state(['!disabled'] if self.selected else ['disabled'])
+        self.compare_button.configure(text='比较方案…')
+        self.compare_button.state(['disabled'])
+        self.generate_button.state(['disabled'])
+        if not self.missing:
+            self.code_summary.set('无需补传')
+            return
+        scope = None
+        if self.scope.get() == '选中区域':
+            if not self.selected:
+                self.code_summary.set('请先在恢复图中选择要补传的区域。')
+                return
+            regions = [self.map_cells[index] for index in self.selected]
+            scope = chain.from_iterable(range(cell.start, cell.end) for cell in regions)
+        self.code_summary.set('正在计算精确补传码长度…')
+        params = self.task.parameters
+        self.preview_stop = threading.Event()
+        self.preview_job = self.preview_pool.submit(
+            exact_choices, params.task_id, params.num_chunks, tuple(self.missing), scope)
+
+    def poll_preview(self):
+        if self.preview_job is None or not self.preview_job.done():
+            return
+        job, self.preview_job = self.preview_job, None
+        try:
+            choices = job.result()
+        except RequestError as exc:
+            self.code_summary.set(f'方案计算失败，{exc}')
+            return
+        if self.exact:
+            self.alternatives = choices
+            self.compare_button.configure(text='比较方案…')
+            self.compare_button.state(['!disabled'])
+            return
+        if not choices:
+            self.code_summary.set('所选区域已恢复，无需补传。')
+            return
+        self.exact = choices
+        self.choose(choices[0])
+        self.compare_button.configure(text='计算短码…')
+        self.preview_job = self.preview_pool.submit(
+            extra_choices, choices[0], whole_task=self.scope.get() == '整个任务', stop=self.preview_stop)
+
+    def compare_options(self):
+        RepairOptionsDialog(self.root, self.theme.colors, self.scope.get(), self.task.parameters.chunk_size,
+                            self.exact, self.alternatives, self.choice, self.choose)
+
+    def choose(self, option):
+        if option is self.choice:
+            return
+        self.choice = option
+        self.set_code('')
+        count = len(option.requested)
+        extra = count - len(self.exact[0].requested)
+        if option.mode == 'all':
+            label = '全部重发'
+        elif extra:
+            label = '合并短码'
+        elif option is self.exact[0]:
+            label = '精确补传 · 自动最短'
+        else:
+            label = f'精确补传 · {encoding_name(option)}'
+        summary = f'{label}   ·   {len(option.code):,} 字符   ·   每轮 {count:,} 包'
+        if extra:
+            summary += f'（多发 {extra:,} 包）'
+        self.code_summary.set(summary)
+        self.generate_button.state(['!disabled'])
+
+    def show_code(self):
+        if self.code_window is None or not self.code_window.winfo_exists():
+            self.code_window = self.show_text('补传码', self.feedback_code, 'char').winfo_toplevel()
+        self.code_window.lift()
+
+    def set_code(self, code):
+        if not code and self.code.get():
+            self.status.set('')
+            if self.code_window is not None:
+                self.code_window.destroy()
+                self.code_window = None
         self.feedback_code = code
         self.code.set(code)
-        self.code_summary.set(summary)
+        self.generate_button.configure(style='TButton' if code else 'Primary.TButton')
+        self.copy_button.configure(style='Primary.TButton' if code else 'TButton')
         for button in (self.view_code_button, self.copy_button, self.export_button):
             button.state(['!disabled'] if code else ['disabled'])
 
-    def generate(self, selected=None):
-        if self.worker is not None or self.task is None:
+    def generate(self):
+        if self.worker is not None or self.choice is None:
             return
-        if selected is not None:
-            self.scope.set('选中区域' if selected else '整个任务')
-        scope = None
-        mode = self.modes[self.mode.get()]
-        if self.scope.get() == '选中区域':
-            if not self.selected:
-                self.status.set('请在源块恢复图中选择区域。')
-                return
-            if mode == 'all':
-                self.status.set('“全部重发”仅适用于整个任务。')
-                return
-            scope = {block for index in self.selected
-                     for block in range(self.map_cells[index].start, self.map_cells[index].end)}
         try:
-            feedback = self.task.feedback(mode, scope)
+            solving = self.task.finish()
         except ValueError as exc:
             self.report_error('补传请求生成失败', str(exc))
             return
+        if self.task.missing != self.missing:
+            self.saved = False
+            self.update_task()
+            if self.task.verified:
+                self.save_output()
+            elif self.save():
+                self.status.set('缺块已更新，请重新核对补传方案。')
+            return
+        self.task.record_feedback(self.choice, solving)
         self.append_log(self.event_text(self.task.events[-1]))
         self.saved = False
-        if self.task.verified and self.task.output_path is None:
-            self.save_output()
-        elif self.save():
-            self.update_task()
-        summary = f'请求 {len(feedback.requested):,} 块 · {len(feedback.code):,} 字符 · {feedback.description}'
-        self.set_code(feedback.code, summary)
-        if self.saved and feedback.requested:
+        self.set_code(self.choice.code)
+        if self.save():
             self.status.set('将补传码交给发送端，在原任务中校验并补传。')
-        elif self.saved and self.missing:
-            self.status.set('所选区域已恢复，可选择其他区域生成补传码。')
 
     def copy(self):
         if self.feedback_code:
@@ -855,6 +948,7 @@ class ReceiverApp:
 
     def poll(self):
         self.poll_after = None
+        self.poll_preview()
         while not self.events.empty():
             kind, value = self.events.get_nowait()
             if kind == 'recording':

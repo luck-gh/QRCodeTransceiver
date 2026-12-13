@@ -237,9 +237,15 @@ class ReceiveTask:
     def feedback(self, mode='auto', scope=None):
         solving = self.finish()
         feedback = create_feedback(self.parameters.task_id, self.parameters.num_chunks, self.missing, mode, scope)
-        self.log('生成补传请求', mode=feedback.description, code_length=len(feedback.code), requested=len(feedback.requested),
-                 total=self.parameters.num_chunks, restored=self.done, missing=len(self.missing), solving=solving)
+        self.record_feedback(feedback, solving)
         return feedback
+
+    def record_feedback(self, feedback, solving):
+        """仅记录已确认的请求, 预览方案不产生事件."""
+        extra = sum(self.glass.chunks[index] is not None for index in feedback.requested)
+        self.log('生成补传请求', mode=feedback.description, code_length=len(feedback.code),
+                 requested=len(feedback.requested), extra=extra, total=self.parameters.num_chunks,
+                 restored=self.done, missing=self.parameters.num_chunks - self.done, solving=solving)
 
     def save(self, path: Path):
         saved_at = time.time()

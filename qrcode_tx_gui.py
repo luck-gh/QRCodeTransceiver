@@ -471,7 +471,12 @@ class SenderApp:
         self.repair_mode = True
         if self.code.get() != feedback.code:
             self.code.set(feedback.code)
-        status = '校验通过 · 与当前任务匹配' if feedback.requested else '校验通过 · 没有待补发的源块'
+        if feedback.mode == 'all':
+            status = '校验通过 · 全部重发，每轮发送全部源块'
+        elif feedback.requested:
+            status = f'校验通过 · {len(feedback.code):,} 字符 · 每轮补发 {len(feedback.requested):,} 包'
+        else:
+            status = '校验通过 · 没有待补发的源块'
         self._set_request(feedback.requested, status, 'green')
         self._refresh()
 

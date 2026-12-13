@@ -3,8 +3,11 @@
 import base64
 import binascii
 import struct
+import sys
 import zlib
+from array import array
 from dataclasses import dataclass
+from itertools import pairwise
 
 
 PREFIX = 'QRF1:'
@@ -28,8 +31,11 @@ def ranges(indices):
 
 
 def integers(values):
-    values = list(values)
-    return struct.pack('>I', len(values)) + b''.join(struct.pack('>I', value) for value in values)
+    # 批量写入大端 u32, 避免比较多种编码时为每个编号单独分配 bytes.
+    data = array('I', values)
+    if sys.byteorder == 'little':
+        data.byteswap()
+    return struct.pack('>I', len(data)) + data.tobytes()
 
 
 class Reader:
@@ -81,10 +87,7 @@ class Feedback:
         return f'{mode}, {codec}'
 
 
-def create(task_id: str, total: int, missing, mode='auto', scope=None) -> Feedback:
-    """比较整个单行补传码的实际长度; 不把全量重发加入自动候选."""
-    if mode not in ('auto', 'missing', 'success', 'bitmap', 'all'):
-        raise RequestError('未知补传描述方式')
+def _request_indices(task_id, total, missing, scope):
     if not 1 <= total <= 1_000_000:
         raise RequestError('无效源块总数')
     if len(task_id) != 64:
@@ -95,29 +98,35 @@ def create(task_id: str, total: int, missing, mode='auto', scope=None) -> Feedba
         raise RequestError('无效任务标识') from exc
     if len(task_bytes) != 32:
         raise RequestError('无效任务标识')
-    selected = set(range(total)) if scope is None else set(scope)
+    selected = range(total) if scope is None else set(scope)
     unknown = set(missing)
-    if any(type(index) is not int or not 0 <= index < total for index in selected | unknown):
+    if any(type(index) is not int or not 0 <= index < total for index in unknown):
         raise RequestError('源块编号超出任务范围')
-    unknown &= selected
-    if mode == 'all':
-        selected, unknown = set(range(total)), set(range(total))
     if not selected:
         raise RequestError('补传选区为空')
-    scope_bytes = integers(value for pair in ranges(sorted(selected)) for value in pair) if len(selected) != total else integers([])
+    if scope is not None and any(type(index) is not int or not 0 <= index < total for index in selected):
+        raise RequestError('源块编号超出任务范围')
+    ordered = tuple(selected) if scope is None else tuple(sorted(selected))
+    return ordered, tuple(index for index in ordered if index in unknown)
+
+
+def _encodings(task_id, total, selected, requested, mode):
+    """对确定的请求集合编码, 所有候选共享同一份有序块号及选区."""
+    scope_bytes = integers(value for pair in ranges(selected) for value in pair) if len(selected) != total else integers([])
+    task_bytes = bytes.fromhex(task_id)
+    if mode == 'all':
+        raw = HEAD.pack(MODES['all'], CODECS['delta'], task_bytes, total) + scope_bytes + integers([])
+        yield Feedback(wrap(raw), task_id, total, selected, 'all', 'delta', selected)
+        return
+    unknown = set(requested)
     directions = ('missing', 'success') if mode == 'auto' else ('missing',) if mode == 'bitmap' else (mode,)
-    candidates = []
     for direction in directions:
-        values = sorted(selected - unknown if direction == 'success' else unknown)
+        values = tuple(index for index in selected if index not in unknown) if direction == 'success' else requested
         codecs = ('delta', 'ranges', 'bitmap') if direction == 'missing' else ('delta', 'ranges')
         if mode == 'bitmap':
             codecs = ('bitmap',)
-        if mode == 'all':
-            codecs = ('delta',)
         for codec in codecs:
-            if direction == 'all':
-                payload = integers([])
-            elif codec == 'delta':
+            if codec == 'delta':
                 previous = 0
                 deltas = []
                 for index in values:
@@ -128,14 +137,65 @@ def create(task_id: str, total: int, missing, mode='auto', scope=None) -> Feedba
                 payload = integers(value for pair in ranges(values) for value in pair)
             else:
                 bitmap = bytearray((len(selected) + 7) // 8)
-                for bit, index in enumerate(sorted(selected)):
+                for bit, index in enumerate(selected):
                     if index in unknown:
                         bitmap[bit // 8] |= 1 << (bit % 8)
                 payload = bytes(bitmap)
             raw = HEAD.pack(MODES[direction], CODECS[codec], task_bytes, total) + scope_bytes + payload
-            code = wrap(raw)
-            candidates.append(Feedback(code, task_id, total, tuple(sorted(unknown)), direction, codec, tuple(sorted(selected))))
-    return min(candidates, key=lambda feedback: len(feedback.code))
+            yield Feedback(wrap(raw), task_id, total, requested, direction, codec, selected)
+
+
+def create(task_id: str, total: int, missing, mode='auto', scope=None) -> Feedback:
+    """比较整个单行补传码的实际长度; 不把全量重发加入自动候选."""
+    if mode not in ('auto', 'missing', 'success', 'bitmap', 'all'):
+        raise RequestError('未知补传描述方式')
+    if mode == 'all' and scope is not None:
+        raise RequestError('全部重发仅适用于整个任务')
+    selected, requested = _request_indices(task_id, total, missing, scope)
+    return min(_encodings(task_id, total, selected, requested, mode), key=lambda item: len(item.code))
+
+
+def _merged_requests(selected, requested):
+    """逐档合并间隔为 1/2/4/8 块以内的缺块, 只填充选区内部的连续间隔."""
+    gaps = {limit: [] for limit in (1, 2, 4, 8)}
+    allowed = set(selected)
+    for left, right in pairwise(requested):
+        size = right - left - 1
+        if 1 <= size <= 8 and all(index in allowed for index in range(left + 1, right)):
+            limit = next(limit for limit in gaps if size <= limit)
+            gaps[limit].extend(range(left + 1, right))
+    expanded = list(requested)
+    for extra in gaps.values():
+        if extra:
+            expanded.extend(extra)
+            yield tuple(sorted(expanded))
+
+
+def exact_choices(task_id: str, total: int, missing, scope=None) -> tuple[Feedback, ...]:
+    """按完整码的长度排列精确方案, 首项与自动最短一致."""
+    selected, requested = _request_indices(task_id, total, missing, scope)
+    if not requested:
+        return ()
+    return tuple(sorted(_encodings(task_id, total, selected, requested, 'auto'), key=lambda item: len(item.code)))
+
+
+def extra_choices(precise: Feedback, *, whole_task: bool, stop=None) -> tuple[Feedback, ...]:
+    """从精确方案派生更短的选项. 全量重发只在整个任务下单独提供."""
+    task_id, total, selected = precise.task_id, precise.total, precise.scope
+    best_length = len(precise.code)
+    shorter = []
+    for expanded in _merged_requests(selected, precise.requested):
+        if stop is not None and stop.is_set():
+            return ()
+        if len(expanded) == total:
+            break
+        candidate = min(_encodings(task_id, total, selected, expanded, 'auto'), key=lambda item: len(item.code))
+        if len(candidate.code) < best_length:
+            shorter.append(candidate)
+            best_length = len(candidate.code)
+    if whole_task:
+        shorter.append(next(_encodings(task_id, total, selected, selected, 'all')))
+    return tuple(shorter)
 
 
 def read(code: str, task_id: str, total: int) -> Feedback:
