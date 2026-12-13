@@ -15,7 +15,28 @@ from qrcode_tx_gui import SenderApp
 from repair_request import read
 from transfer_protocol import Packet, SOURCE
 from transfer_state import ReceiveTask
+from ui_theme import create_root
 from video_samples import samples
+
+
+def check_windows_icons(root):
+    """检查真实的进程分组和窗口大小图标, 任务栏最终显示仍需实机核对."""
+    import ctypes
+    app_id = ctypes.c_wchar_p()
+    ctypes.oledll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(app_id))
+    try:
+        assert app_id.value == 'HOWE.QRCodeTransceiver.Receiver'
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(app_id)
+    root.attributes('-alpha', 0)
+    root.deiconify()
+    root.update()
+    window = ctypes.c_void_p(int(root.frame(), 0))
+    get_icon = ctypes.windll.user32.SendMessageW
+    get_icon.restype = ctypes.c_void_p
+    for size in (0, 1):  # WM_GETICON, ICON_SMALL / ICON_BIG
+        assert get_icon(window, 0x007F, size, 0)
+    root.withdraw()
 
 
 def wait_for_preview(app):
@@ -28,7 +49,7 @@ def wait_for_preview(app):
 
 
 def main():
-    root = tk.Tk()
+    root = create_root('Receiver')
     root.withdraw()
     sender_root = tk.Toplevel(root)
     sender_root.withdraw()
@@ -41,6 +62,8 @@ def main():
         task.finish()
         task.save(folder / 'receive.qrrx')
         app = ReceiverApp(root)
+        if sys.platform == 'win32':
+            check_windows_icons(root)
         app.task = task
         app.output.set(str(folder / 'received'))
         app.update_task()

@@ -23,7 +23,7 @@ from repair_options_view import RepairOptionsDialog, encoding_name
 from repair_request import RequestError, exact_choices, extra_choices
 from screen_record import record_screen
 from transfer_state import ReceiveTask, atomic_write
-from ui_theme import Theme, load_defaults, save_defaults
+from ui_theme import Theme, create_root, load_defaults, save_defaults
 
 
 class ReceiverApp:
@@ -994,7 +994,7 @@ class ReceiverApp:
 
 
 def main():
-    root = tk.Tk()
+    root = create_root('Receiver')
     if '--self-test' in sys.argv:
         root.withdraw()
         ReceiverApp(root)

@@ -12,7 +12,7 @@ import cv2
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from build_exe import BUNDLE_NAME, ROLE_EXECUTABLES, ROLE_NAMES
+from build_exe import APP_ICON, BUNDLE_NAME, ROLE_EXECUTABLES, ROLE_NAMES
 from test_video_rx import VideoIntegrationTests
 from qr_decode import decode_with_fallback
 from transfer_state import ReceiveTask, SendTask
@@ -20,12 +20,37 @@ from transfer_protocol import Packet, SOURCE
 from video_samples import write_video, stalled_sample
 
 
+def check_exe_icon(executable):
+    """核对图标组与每个图像资源, 防止某个入口仍使用打包器的默认图标."""
+    import pefile
+    from PyInstaller.utils.win32.icon import IconFile, RT_GROUP_ICON, RT_ICON
+
+    source = IconFile(str(ROOT / APP_ICON))
+    expected = {(RT_GROUP_ICON, 1): source.grp_icon_dir() + source.grp_icondir_entries()}
+    expected.update({(RT_ICON, i): data for i, data in enumerate(source.images, 1)})
+    with pefile.PE(str(executable), fast_load=True) as pe:
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_RESOURCE']])
+        actual = {}
+        for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries:
+            if kind.id in (RT_ICON, RT_GROUP_ICON):
+                for entry in kind.directory.entries:
+                    language, = entry.directory.entries
+                    blob = language.data.struct
+                    actual[kind.id, entry.id] = pe.get_data(blob.OffsetToData, blob.Size)
+    if actual != expected:
+        raise RuntimeError(f'{executable.name} 内嵌图标与 {APP_ICON} 不一致')
+
+
 def smoke_role(folder, top, role):
     suffix = '.exe' if sys.platform == 'win32' else ''
     names = ROLE_EXECUTABLES[role]
     gui, cli = (top / (name + suffix) for name in names)
+    if (top / '_internal' / APP_ICON).read_bytes() != (ROOT / APP_ICON).read_bytes():
+        raise RuntimeError(f'{role} 运行时图标与 {APP_ICON} 不一致')
     environment = {key: value for key, value in os.environ.items() if not key.upper().startswith('PYTHON')}
     if sys.platform == 'win32':
+        check_exe_icon(gui)
+        check_exe_icon(cli)
         system = Path(os.environ['SystemRoot'])
         environment['PATH'] = str(system / 'System32') + os.pathsep + str(system)
     else:

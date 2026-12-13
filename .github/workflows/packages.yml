@@ -9,6 +9,7 @@ on:
       - '**.py'
       - 'requirements*.txt'
       - 'packaging/**'
+      - 'resources/**'
       - 'docs/**'
       - '.github/workflows/packages.yml'
 

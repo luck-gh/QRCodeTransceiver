@@ -56,9 +56,9 @@ def main(argv=None):
                 if offset == total:
                     break
         else:
-            import tkinter as tk
             from qrcode_tx_gui import SenderApp
-            root = tk.Tk()
+            from ui_theme import create_root
+            root = create_root('Sender')
             app = SenderApp(root, task)
             for name, value in (
                 ('interval', args.interval), ('size', args.size), ('extra', args.extra),

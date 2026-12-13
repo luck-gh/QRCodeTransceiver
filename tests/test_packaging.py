@@ -88,6 +88,8 @@ class PackageTests(unittest.TestCase):
                         names = source.namelist()
                         for path in build_exe.ROLE_FILES[role]:
                             self.assertIn(top + path, names)
+                        self.assertEqual(source.read(top + build_exe.APP_ICON),
+                                         (build_exe.ROOT / build_exe.APP_ICON).read_bytes())
                         self.assertFalse(any('wheelhouse/' in name or 'venv/' in name for name in names))
                         extension = 'cmd' if system == 'windows' else 'sh'
                         self.assertIn(top + 'install.' + extension, names)

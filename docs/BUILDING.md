@@ -16,6 +16,12 @@
 每端的 GUI 和 CLI 共用该端自己的 `_internal`。合包保留两个运行库目录。
 示例输出使用 `--output-dir dist/current`。
 
+## 应用图标与任务栏
+
+收发端共用项目内的 `resources/HOWE_LOGO.ico`。Tk 直接加载其中的 16、24、32、48、64、128、256 像素 PNG 帧。换标时保留多尺寸 PNG 帧，包括小尺寸专用笔画。Windows 四个 EXE 都内嵌图标，两端的运行目录均保留 `_internal/resources/HOWE_LOGO.ico`。源码包和离线包也携带原件。
+
+Windows 在创建 Tk 窗口前设置应用标识。发送端为 `HOWE.QRCodeTransceiver.Sender`，接收端为 `HOWE.QRCodeTransceiver.Receiver`。从命令行打开播放器沿用发送端标识。发布前从不同工作目录同时打开两个 GUI，核对任务栏分别显示两个带 HOWE 图标的按钮，再检查播放器、补传方案窗口及亮暗主题下的标题栏。
+
 ## 本机构建 Windows 成品
 
 使用 CPython 3.12, 位数与交付目标一致:
@@ -107,7 +113,7 @@ python tests/smoke_package.py dist/current/QRCodeTransceiver-Windows-x64.zip
 
 Linux 改成对应 ZIP, GUI 验收需要图形环境或 Xvfb.
 成品验收会解压到新目录、移除 Python 环境变量和开发 PATH, 验证两端 GUI/CLI 启动、
-发送端生成码的数据内容及接收端的 MP4 逐字节恢复和失败状态.
+两端运行图标、Windows 四个 EXE 的图标组和全部图像帧、发送端生成码的数据内容及接收端的 MP4 逐字节恢复和失败状态.
 `--self-test` 是 GUI 的维护入口; 普通用户直接打开窗口即可.
 
 [验证范围](VALIDATION.md) 区分实构/实测与未运行的目标.

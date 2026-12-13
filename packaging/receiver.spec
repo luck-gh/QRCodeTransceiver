@@ -4,6 +4,8 @@ import sys
 from PyInstaller.depend.bindepend import resolve_library_path
 
 root = Path(SPECPATH).parent
+logo = str(root / 'resources' / 'HOWE_LOGO.ico')
+exe_icon = logo if sys.platform == 'win32' else None
 binaries = []
 if sys.platform == 'linux':
     # 固定基线的 X11/OpenGL 分派运行库; 不打包显卡驱动或 glibc.
@@ -14,11 +16,12 @@ if sys.platform == 'linux':
             raise SystemExit(f'构建机缺少 {name}')
         binaries.append((path, '.'))
 hooks = [str(root / 'packaging' / 'rthook_receiver.py')]
-gui = Analysis([str(root / 'qrcode_rx_gui.py')], pathex=[str(root)], binaries=binaries, runtime_hooks=hooks, excludes=['pyzbar'])
+gui = Analysis([str(root / 'qrcode_rx_gui.py')], pathex=[str(root)], binaries=binaries,
+               datas=[(logo, 'resources')], runtime_hooks=hooks, excludes=['pyzbar'])
 cli = Analysis([str(root / 'qrcode_rx.py')], pathex=[str(root)], binaries=binaries, runtime_hooks=hooks, excludes=['pyzbar'])
 gui_exe = EXE(PYZ(gui.pure), gui.scripts, [], exclude_binaries=True,
-              name='QRReceiver', console=False, upx=False)
+              name='QRReceiver', icon=exe_icon, console=False, upx=False)
 cli_exe = EXE(PYZ(cli.pure), cli.scripts, [], exclude_binaries=True,
-              name='QRReceiveCLI', console=True, upx=False)
+              name='QRReceiveCLI', icon=exe_icon, console=True, upx=False)
 bundle = COLLECT(gui_exe, cli_exe, gui.binaries, gui.datas, cli.binaries, cli.datas,
                  name='QRCodeReceiver', upx=False)

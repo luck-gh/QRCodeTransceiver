@@ -2,12 +2,30 @@
 
 import json
 import os
+import struct
 import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import font, messagebox, ttk
 
 from transfer_state import atomic_write
+
+
+def create_root(role):
+    """在创建首个窗口前区分收发端的 Windows 任务栏分组."""
+    if sys.platform == 'win32':
+        import ctypes
+        ctypes.oledll.shell32.SetCurrentProcessExplicitAppUserModelID(f'HOWE.QRCodeTransceiver.{role}')
+    return tk.Tk()
+
+
+def _icon_images(root):
+    """直接交给 Tk 解码 ICO 中的原尺寸 PNG 帧, 接收端无需 Pillow."""
+    data = (Path(__file__).resolve().parent / 'resources' / 'HOWE_LOGO.ico').read_bytes()
+    count, = struct.unpack_from('<H', data, 4)
+    entries = struct.iter_unpack('<8xII', data[6:6 + count * 16])
+    return [tk.PhotoImage(master=root, data=data[offset:offset + size], format='png')
+            for size, offset in entries]
 
 
 PALETTES = {
@@ -72,6 +90,8 @@ class Theme:
         self.style = ttk.Style(root)
         app = root._root()
         if not hasattr(app, '_qr_appearance'):
+            icons = _icon_images(app)
+            app.iconphoto(True, *icons)
             default = load_defaults('appearance').get('theme', 'light')
             if default not in PALETTES:
                 raise ValueError(f'未知的窗口主题: {default}')
@@ -84,10 +104,13 @@ class Theme:
                             '-foreground', colors['fg'], '-selectbackground', colors['accent'],
                             '-selectforeground', colors['accent_fg'])
             app.bind_class('ComboboxListbox', '<Map>', color_list, add='+')
-            if sys.platform == 'win32' and sys.getwindowsversion().build >= 22000:
+            if sys.platform == 'win32':
                 def mapped(event):
                     if isinstance(event.widget, (tk.Tk, tk.Toplevel)) and not event.widget.overrideredirect():
-                        _color_caption(event.widget, PALETTES[app._qr_appearance.get()])
+                        # Tk 的类默认图标会缩放小图. 显式设置窗口的大图和小图以保留原始笔画.
+                        event.widget.iconphoto(False, *icons)
+                        if sys.getwindowsversion().build >= 22000:
+                            _color_caption(event.widget, PALETTES[app._qr_appearance.get()])
                 app.bind_all('<Map>', mapped, add='+')
         self._choice = app._qr_appearance
         self._callbacks = []

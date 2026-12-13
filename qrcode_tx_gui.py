@@ -15,7 +15,7 @@ from qr_render import ERROR_CORRECTION_LEVELS, build_qr
 from repair_request import ranges
 from transfer_protocol import MAX_CHUNK_SIZE, SOURCE
 from transfer_state import SendTask
-from ui_theme import Theme, load_defaults, save_defaults
+from ui_theme import Theme, create_root, load_defaults, save_defaults
 
 
 DEFAULTS = {
@@ -744,7 +744,7 @@ class SenderApp:
 
 
 def main():
-    root = tk.Tk()
+    root = create_root('Sender')
     if '--self-test' in sys.argv:
         root.withdraw()
         SenderApp(root)
